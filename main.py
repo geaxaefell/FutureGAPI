@@ -15,6 +15,7 @@ ph = PasswordHasher()
 connections, verifers = {}, {}
 dotenv.load_dotenv(".env")
 url = os.getenv("url")
+host = os.getenv("host")
 pool = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -59,7 +60,10 @@ async def get_db():
         yield db
 app = FastAPI(lifespan=lifespan)
 resend.api_key = os.getenv("rak")
-@app.options("/{username}")
+# @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+async def maintenance():
+    return Response(headers={"under maintenance":"[enter Self@maintence]"}, status_code=503)
+@app.options("/profile/{username}")
 async def accessinfo():
     return Response(
         status_code=200,
@@ -127,8 +131,6 @@ async def pl(request: Request, data: list = Body(...), db = Depends(get_db)):
                                     return JSONResponse(content={"denied":"unsupported characters"}, status_code=403)
                             else:
                                 return JSONResponse(content={"denied":"too short username"}, status_code=403)
-                            await cursor.execute("SELECT * FROM players WHERE LOWER(username) = %s OR email = %s",(data[1].lower(),data[3]))
-                            result = await cursor.fetchone()
                             print("[+] Password hashing;", flush=True)
                             data[2] = await asyncio.to_thread(ph.hash, data[2])
                             print("Done!", flush=True)
@@ -147,11 +149,12 @@ async def pl(request: Request, data: list = Body(...), db = Depends(get_db)):
                                 exists = cursor.rowcount
                             print("Done!", flush=True)
                             print("[+] Preparing to sending message(writing to var);", flush=True)
-                            msg = {
-                                "from": "Delicious Valley <onboarding@resend.dev>",
+                            msg = {"msg":
+                                {"from": "Delicious Valley <onboarding@resend.dev>",
                                 "to": [data[3]],
                                 "subject": "Verify your email - Delicious Valley",
-                                "html": f'<p>Someone register account in Delicious Valley with your email adress and username "{data[1]}". If it was you, click here:</p>\n<a href=\"http://127.0.0.1:1260/verify/{code}\">Verify</a>'
+                                "html": f'<p>Someone register account in Delicious Valley with your email adress and username "{data[1]}". If it was you, click here:</p>\n<a href=\"{host}verify/{code}\">Verify</a>'},
+                                "code": 201, "res": {"ok":tokens[1]}
                             }
                             print("Done!", flush=True)
                         else:
@@ -183,7 +186,7 @@ async def pl(request: Request, data: list = Body(...), db = Depends(get_db)):
                                 await cursor.execute("DELETE FROM players WHERE id = %s",(pid,))
                                 return JSONResponse(content=["ok"], status_code=200)
                             elif data[0] == "update":
-                                if len(data) == 5:
+                                if len(data) >= 5:
                                     if data[3] == "username":
                                         parts = str(data[4]).split()
                                         data[4] = " ".join(parts)
@@ -211,18 +214,18 @@ async def pl(request: Request, data: list = Body(...), db = Depends(get_db)):
                                             if not npid is None:
                                                 if npid[0] == pid:
                                                     try:
-                                                        async with db.transaction():
-                                                            await cursor.execute("UPDATE players SET origname = %s WHERE id = %s",(data[4],pid))
-                                                            await cursor.execute("UPDATE players SET username = %s WHERE id = %s",(data[4],pid))
-                                                            return JSONResponse(content={"ok":"vacant"}, status_code=200)
+                                                        await cursor.execute("UPDATE players SET origname = %s WHERE id = %s",(data[4],pid))
+                                                        await cursor.execute("UPDATE players SET username = %s WHERE id = %s",(data[4],pid))
+                                                        if len(data) == 6 and data[5]:
+                                                            await cursor.execute("UPDATE maps SET owner = %s WHERE pid = %s",(data[4],pid))
+                                                        return JSONResponse(content={"ok":"vacant"}, status_code=200)
                                                     except IntegrityError:
                                                         return JSONResponse(content={"error":"busy"}, status_code=409)
                                                 else:
                                                     await cursor.execute("SELECT * FROM players WHERE username = %s",(data[4],))
                                                     nick = await cursor.fetchone()
                                                     if nick is None:
-                                                        async with db.transaction():
-                                                            await cursor.execute("UPDATE players SET username = %s WHERE id = %s",(data[4],npid[0]))
+                                                        await cursor.execute("UPDATE players SET username = %s WHERE id = %s",(data[4],npid[0]))
                                                         return JSONResponse(content={"ok":"vacant"}, status_code=200)
                                                     else:
                                                         return JSONResponse(content={"error":"busy"}, status_code=409)
@@ -244,6 +247,8 @@ async def pl(request: Request, data: list = Body(...), db = Depends(get_db)):
                                                         async with db.transaction():
                                                             await cursor.execute("UPDATE players SET origname = %s WHERE id = %s",(data[4],pid))
                                                             await cursor.execute("UPDATE players SET username = %s WHERE id = %s",(data[4],pid))
+                                                            if len(data) == 6 and data[5]:
+                                                                await cursor.execute("UPDATE maps SET owner = %s WHERE pid = %s",(data[4],pid))
                                                         return JSONResponse(content={"ok":"vacant"}, status_code=200)
                                                     except IntegrityError:
                                                         return JSONResponse(content={"error":"busy"}, status_code=409)
@@ -266,18 +271,21 @@ async def pl(request: Request, data: list = Body(...), db = Depends(get_db)):
                                             email = validate_email(data[3],check_deliverability=False)
                                         except EmailNotValidError:
                                             return JSONResponse(content={"error":"Invalid email"}, status_code=400)
-                                        data[3] = email.normalized
+                                        data[3] = email.normalized.lower()
                                         token = secrets.token_hex(16)
                                         await cursor.execute("SELECT email FROM players WHERE id = %s",(pid,))
                                         lmail = await cursor.fetchone()
-                                        await cursor.execute("UPDATE players SET email = %s,verifed = FALSE,lmail = %s,code = %s WHERE id = %s",(data[3],lmail[0],hashlib.sha256(token.encode()).hexdigest(),pid))
-                                        res = await resend.Emails.send_async({
-                                            "from": "Delicious Valley <onboarding@resend.dev>",
+                                        try:
+                                            await cursor.execute("UPDATE players SET email = %s,verifed = FALSE,lmail = %s,code = %s WHERE id = %s",(data[3],lmail[0],hashlib.sha256(token.encode()).hexdigest(),pid))
+                                        except IntegrityError:
+                                            return JSONResponse(content={"error":"busy"}, status_code=409)
+                                        msg = {"msg":
+                                            {"from": "Delicious Valley <onboarding@resend.dev>",
                                             "to": [data[3]],
                                             "subject": "Verify your email - Delicious Valley",
-                                            "html": f"<p>Someone changed email in your DV account. If it was you, click here:</p>\n<a href=\"http://127.0.0.1:1260/verify/{token}\">Verify email</a>\n<a href=\"http://127.0.0.1:1260/cancel/{token}\">No, it's not me (return previous email)</a>"
-                                        })
-                                        return JSONResponse(content=["ok"], status_code=200)
+                                            "html": f"<p>Someone changed email in your DV account. If it was you, click here:</p>\n<a href=\"{host}verify/{token}\">Verify email</a>\n<a href=\"{host}cancel/{token}\">No, it's not me (return previous email)</a>"},
+                                            "code": 200, "res": ["ok"]
+                                        }
                                     else:
                                         return JSONResponse(content={"error":"unknown property"}, status_code=400)
                                 else:
@@ -286,7 +294,6 @@ async def pl(request: Request, data: list = Body(...), db = Depends(get_db)):
                                 if len(data) != 3:
                                     return JSONResponse(content={"error":f"too {"few" if len(data) < 3 else "many"} args"}, status_code=400)
                                 if data[2] == "id":
-                                    "#00AAEE"
                                     now = datetime.datetime.now()
                                     if now.month == 4 and now.day == 2:
                                         await cursor.execute("UPDATE players SET username = origname")
@@ -319,13 +326,13 @@ async def pl(request: Request, data: list = Body(...), db = Depends(get_db)):
                                             tokens = (secrets.token_hex(16),secrets.token_hex(16))
                                             await cursor.execute("INSERT INTO sessions (id,key,time,pid) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",(hashlib.sha256(tokens[1].encode()).hexdigest(),hashlib.sha256(tokens[0].encode()).hexdigest(),datetime.datetime.now(),pshash[2]))
                                             exists = cursor.rowcount
-                                        res = await resend.Emails.send_async({
-                                            "from": "Delicious Valley <onboarding@resend.dev>",
-                                            "to": [pshash[1]],
-                                            "subject": "Someone logged in your DV account!",
-                                            "html": f"<a href=\"http://127.0.0.1:1260/trust/{tokens[0]}\">Yes, it's me</a>\n<a href=\"http://127.0.0.1:1260/delete/{tokens[0]}\">No, it isn't me</a>"
-                                        })
-                                        return JSONResponse(content={"ok":tokens[1]}, status_code=200)
+                                            msg = {"msg":
+                                                {"from": "Delicious Valley <onboarding@resend.dev>",
+                                                "to": [pshash[1]],
+                                                "subject": "Someone logged in your DV account!",
+                                                "html": f"<a href=\"{host}trust/{tokens[0]}\">Yes, it's me</a>\n<a href=\"{host}delete/{tokens[0]}\">No, it isn't me</a>"},
+                                                "code": 200, "res": {"ok":tokens[1]}
+                                            }
                                     else:
                                         return JSONResponse(content={"error":"user with this username doesn't exists"}, status_code=400)
                                 except VerifyMismatchError:
@@ -338,14 +345,18 @@ async def pl(request: Request, data: list = Body(...), db = Depends(get_db)):
                                 return JSONResponse(content={"error":"unknown command"}, status_code=400)
             if not msg is None:
                 print("[+] Expectation to sending...", flush=True)
-                res = await asyncio.wait_for(
-                    resend.Emails.send_async(msg),
-                    timeout=8.0
-                )
-                print("[+] Message sent!\nRegister finished.", flush=True)
-                return JSONResponse(content={"ok":tokens[1]}, status_code=201)
+                try:
+                    res = await asyncio.wait_for(
+                        resend.Emails.send_async(msg["msg"]),
+                        timeout=8.0
+                    )
+                except Exception as e:
+                    print(f"[-] Resend error: {e}", flush=True)
+                    return JSONResponse(content={"error":"failed to send email"}, status_code=503)
+                print("[+] Message sent!\n", flush=True)
+                return JSONResponse(content=msg["res"], status_code=msg["code"])
 @app.websocket("/{map}")
-async def cfl(websocket: WebSocket, map: str):
+async def cfl(websocket: WebSocket, map: int):
         default = object()
         raw = websocket.headers.get("Authorization", default)
         if raw is default:
@@ -390,15 +401,15 @@ async def cfl(websocket: WebSocket, map: str):
                         else:
                             await websocket.close(code=1008, reason="email's not verifed")
                             return
-                        await cursor.execute("SELECT * FROM maps WHERE name = %s",(map,))
+                        await cursor.execute("SELECT * FROM maps WHERE id = %s",(map,))
                         _Room = await cursor.fetchone()
                         if _Room is None:
                             await websocket.close(code=1008, reason="map doesn't exists")
                             return
-                        await cursor.execute("SELECT poses FROM maps WHERE name = %s",(map,))
+                        await cursor.execute("SELECT poses FROM maps WHERE id = %s",(map,))
                         _Poses = await cursor.fetchone()
                         _Poses = _Poses[0]
-                        connections.setdefault(map,{})
+                        connections.setdefault(map,{"$":_Poses})
                         if not name in _Poses["house"]:
                             poses = websocket.query_params.get("poses")
                             if poses is None:
@@ -418,9 +429,7 @@ async def cfl(websocket: WebSocket, map: str):
                                 return
                             _Poses["house"][name] = (poses[0],poses[1])
                             _Poses["trade"][name] = (poses[2],poses[3])
-                            await cursor.execute("UPDATE maps SET poses = %s WHERE name = %s",(Jsonb(_Poses),map))
-                            connections[map]["$"] = _Poses
-                        if not connections[map].get("$"):
+                            await cursor.execute("UPDATE maps SET poses = %s WHERE id = %s",(Jsonb(_Poses),map))
                             connections[map]["$"] = _Poses
                         await cursor.execute("SELECT username FROM players WHERE origname = %s",(name,))
                         n2n = await cursor.fetchone()
@@ -503,8 +512,8 @@ async def cfl(websocket: WebSocket, map: str):
                                     if connections[map][x]["websocket"] != websocket:
                                         await connections[map][x]["websocket"].send_json(message)
                         if message == {name:[connections[map][name]["x"],connections[map][name]["y"]]}:
-                            houses = tuple(connections[map]["$"]["houses"].values())
-                            owners = tuple(connections[map]["$"]["houses"].keys())
+                            houses = tuple(connections[map]["$"]["house"].values())
+                            owners = tuple(connections[map]["$"]["house"].keys())
                             for i in range(len(houses)):
                                 if abs(connections[map][name]["x"] - houses[i][0]) < display[0] and abs(connections[map][name]["y"] - houses[i][1]) < display[1]:
                                     await websocket.send_json({f"{owners[i]}'s house":(houses[i][0],houses[i][1])})
@@ -515,10 +524,13 @@ async def cfl(websocket: WebSocket, map: str):
                                     await websocket.send_json({f"{owners[i]}'s shop":(shops[i][0],shops[i][1])})
                 else:
                     await websocket.send_json({"error":"Invalid format"})                  
-        except WebSocketDisconnect:
+        finally:
             if map in connections:
                 if name in connections[map]:
-                    del connections[map][name]
+                    if len(connections[map]) == 2:
+                        del connections[map]
+                    else:
+                        del connections[map][name]
                 for x in list(connections[map].keys()):
                     if x in connections[map]:
                         if x != "$":
@@ -530,26 +542,27 @@ async def maps(data: list = Body(...)):
         async with pool.connection() as db:
             async with db.transaction():
                 async with db.cursor() as cursor:
-                    if data[0] != "select":
-                        await cursor.execute("SELECT pid,trusted,time FROM sessions WHERE id = %s",(hashlib.sha256(data[1].encode()).hexdigest(),))
-                        result = await cursor.fetchone()
-                        if not result is None:
-                            if result[1]:
-                                pid = result[0]
-                                await cursor.execute("SELECT verifed FROM players WHERE id = %s",(pid,))
-                                result2 = await cursor.fetchone()
-                                if not result2[0]:
-                                    return JSONResponse(content={"error":"email isn't verifed"}, status_code=403)
-                                await cursor.execute("SELECT trust_in FROM players WHERE id = %s",(pid,))
-                                shelf_life = await cursor.fetchone()
-                                if (datetime.datetime.now()-result[2]).days > shelf_life[0]:
-                                    await cursor.execute("DELETE FROM sessions WHERE id = %s",(hashlib.sha256(data[1].encode()).hexdigest(),))
-                                    return JSONResponse(content={"error":"session isn't trusted in specifed time"}, status_code=403)
-                                await cursor.execute("SELECT origname FROM players WHERE id = %s",(pid,))
-                                name = await cursor.fetchone()
-                                name = name[0]
+                    await cursor.execute("SELECT pid,trusted,time FROM sessions WHERE id = %s",(hashlib.sha256(data[1].encode()).hexdigest(),))
+                    result = await cursor.fetchone()
+                    if not result is None:
+                        if result[1]:
+                            pid = result[0]
+                            await cursor.execute("SELECT verifed FROM players WHERE id = %s",(pid,))
+                            result2 = await cursor.fetchone()
+                            if not result2[0]:
+                                return JSONResponse(content={"error":"email isn't verifed"}, status_code=403)
+                            await cursor.execute("SELECT trust_in FROM players WHERE id = %s",(pid,))
+                            shelf_life = await cursor.fetchone()
+                            if (datetime.datetime.now()-result[2]).days > shelf_life[0]:
+                                await cursor.execute("DELETE FROM sessions WHERE id = %s",(hashlib.sha256(data[1].encode()).hexdigest(),))
+                                return JSONResponse(content={"error":"session isn't trusted in specifed time"}, status_code=403)
+                            await cursor.execute("SELECT origname FROM players WHERE id = %s",(pid,))
+                            name = await cursor.fetchone()
+                            name = name[0]
                         else:
-                            return JSONResponse(content={"error":"session doesn't exist"}, status_code=400)
+                            return JSONResponse(content={"error":"session isn't trusted"}, status_code=403)
+                    else:
+                        return JSONResponse(content={"error":"session doesn't exist"}, status_code=400)
                     if data[0] == "create":
                         if 3 <= len(data) <= 4:
                             data[2] = " ".join(str(data[2]).split())
@@ -559,7 +572,7 @@ async def maps(data: list = Body(...)):
                                 return JSONResponse(content={"error":"unsupported characters"}, status_code=400)
                             while True:
                                 token = secrets.token_hex(16)
-                                await cursor.execute("INSERT INTO maps(name,owner,token,descript) VALUES(%s,%s,%s,%s) ON CONFLICT(token) DO NOTHING",(data[2],name,hashlib.sha256(token.encode()).hexdigest(),data[3] if len(data) == 4 else None))
+                                await cursor.execute("INSERT INTO maps(name,owner,pid,token,descript) VALUES(%s,%s,%s,%s,%s) ON CONFLICT(token) DO NOTHING",(data[2],name,pid,hashlib.sha256(token.encode()).hexdigest(),data[3] if len(data) == 4 else None))
                                 if cursor.rowcount:
                                     break
                             return JSONResponse(content=["ok"], status_code=201)
@@ -567,7 +580,7 @@ async def maps(data: list = Body(...)):
                             return JSONResponse(content={"error":f"too {"few" if len(data) < 3 else "many"} args"}, status_code=400)
                     elif data[0] == "delete":
                         if len(data) == 3:
-                            await cursor.execute("DELETE FROM maps WHERE name = %s AND owner = %s",(data[2],name))
+                            await cursor.execute("DELETE FROM maps WHERE name = %s AND pid = %s",(data[2],pid))
                             if cursor.rowcount:
                                 return JSONResponse(content=["ok"], status_code=200)
                             else:
@@ -576,52 +589,62 @@ async def maps(data: list = Body(...)):
                             return JSONResponse(content={"error":f"too {"few" if len(data) < 3 else "many"} args"}, status_code=400)
                     elif data[0] == "ushare":
                         if len(data) == 3:
-                            if has_profanity(str(data[2])):
-                                return JSONResponse(content={"denied":"uncensored mapname"}, status_code=403)
-                            await cursor.execute("SELECT * FROM maps WHERE name = %s AND owner = %s",(data[2],name))
+                            await cursor.execute("SELECT * FROM maps WHERE name = %s AND pid = %s",(data[2],pid))
                             map = await cursor.fetchone()
                             if not map:
                                 return JSONResponse(content={"error":"map doesn't exist"}, status_code=400)
                             try:
-                                await cursor.execute("UPDATE maps SET shared = NOT shared WHERE name = %s AND owner = %s",(data[2],name))
+                                await cursor.execute("UPDATE maps SET shared = NOT shared WHERE name = %s AND pid = %s RETURNING shared",(data[2],pid))
+                                shared = await cursor.fetchone()
+                                if has_profanity(str(data[2])):
+                                    if shared:
+                                        await cursor.execute("UPDATE maps SET shared = FALSE WHERE name = %s AND pid = %s RETURNING shared",(data[2],pid))
+                                    return JSONResponse(content={"denied":"uncensored mapname"}, status_code=403)
                             except IntegrityError:
                                 return JSONResponse(content={"error":"busy"}, status_code=409)
                             return JSONResponse(content=["ok"], status_code=200)
                         else:
                             return JSONResponse(content={"error":f"too {"few" if len(data) < 3 else "many"} args"}, status_code=400)
-                    elif data[0] == "select":
-                        # if len(data) == 3
-                        # return JSONResponse((await (await cursor.execute("SELECT * FROM maps WHERE name = %s",(data[1],))).fetchone()))
-                        pass
+                    elif data[0] == "rename":
+                        if len(data) == 4:
+                            if has_profanity(str(data[3])):
+                                return JSONResponse(content={"denied":"uncensored mapname"}, status_code=403)
+                            await cursor.execute("SELECT * FROM maps WHERE name = %s AND pid = %s",(data[2],pid))
+                            map = await cursor.fetchone()
+                            if not map:
+                                return JSONResponse(content={"error":"map doesn't exist"}, status_code=400)
+                            try:
+                                await cursor.execute("UPDATE maps SET name = %s WHERE name = %s AND pid = %s",(str(data[3]),data[2],pid))
+                            except IntegrityError:
+                                return JSONResponse(content={"error":"busy"}, status_code=409)
+                            return JSONResponse(content=["ok"], status_code=200)
+                        else:
+                            return JSONResponse(content={"error":f"too {"few" if len(data) < 4 else "many"} args"}, status_code=400)
                     else:
                         return JSONResponse(content={"error": "unknown command"}, status_code=400)
+    else:
+        return JSONResponse(content={"error":"Invalid format"}, status_code=400)
 @app.get("/profile/{username}")
 async def profile(username: str, mode: Literal["auto","name","id"] = "auto"):
-    match mode:
-        case "auto":
-            try:
-                async with pool.connection() as db:
-                    async with db.cursor() as cursor:
+    async with pool.connection() as db:
+        async with db.cursor() as cursor:
+            match mode:
+                case "auto":
+                    try:
                         await cursor.execute("SELECT yt,comments,skin,username FROM players WHERE id = %s",(int(username),))
                         result = await cursor.fetchone()
-            except ValueError:
-                async with pool.connection() as db:
-                    async with db.cursor() as cursor:
+                    except ValueError:
                         await cursor.execute("SELECT yt,comments,skin,id FROM players WHERE LOWER(username) = %s",(username.lower(),))
                         result = await cursor.fetchone()
-        case "name":
-            async with pool.connection() as db:
-                async with db.cursor() as cursor:
+                case "name":
                     await cursor.execute("SELECT yt,comments,skin,id FROM players WHERE LOWER(username) = %s",(username.lower(),))
                     result = await cursor.fetchone()
-        case _:
-            try:
-                async with pool.connection() as db:
-                    async with db.cursor() as cursor:
+                case _:
+                    try:
                         await cursor.execute("SELECT yt,comments,skin,username FROM players WHERE id = %s",(int(username),))
                         result = await cursor.fetchone()
-            except ValueError:
-                return Response(status_code=422)
+                    except ValueError:
+                        return Response(status_code=422)
     return JSONResponse(content=result,
         headers={
             "Access-Control-Allow-Origin": "*",
@@ -629,16 +652,10 @@ async def profile(username: str, mode: Literal["auto","name","id"] = "auto"):
             "Access-Control-Allow-Headers": "*",
         }, status_code=200 if result else 404)
 @app.get("/trust/{id}")
-async def trstpage(id: str):
-    return FileResponse("stage.html", media_type="text/html")
 @app.get("/delete/{id}")
-async def delpage(id: str):
-    return FileResponse("stage.html", media_type="text/html")
 @app.get("/verify/{id}")
-async def mailpage(id: str):
-    return FileResponse("stage.html", media_type="text/html")
 @app.get("/cancel/{id}")
-async def lmailpage(id: str):
+async def stagepage(id: str):
     return FileResponse("stage.html", media_type="text/html")
 @app.post("/trust/{id}")
 async def trust(id: str):
@@ -768,8 +785,8 @@ async def svg():
 @app.get("/krolyash.svg")
 async def svg():
     return FileResponse("krolyash.svg", media_type="image/svg+xml")
-@app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
-async def route():
+@app.get("/{path:path}")
+async def wrongpage():
     stages = ("Looking for something?","There's nothing for see...","Nothing is hidden","It's wrong dimension!","Why you here?","Hide N Seek...?")
     html = """
         <!DOCTYPE html>
@@ -792,6 +809,9 @@ async def route():
         </html>
     """
     return Response(Template(html).render(title=stages[random.randint(0,3)],main=stages[random.randint(0,5)]), media_type="text/html")
+@app.api_route("/{path:path}", methods=["POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
+async def undefined():
+    return Response(status_code=404)
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run("main:app", host="0.0.0.0", port=1260)
